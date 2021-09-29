@@ -1,0 +1,93 @@
+from odoo import api, fields, models
+
+
+class AccountInvoiceLine(models.Model):
+    _inherit = "account.invoice.line"
+
+    product_type = fields.Selection(related="product_id.type", readonly=True)
+    is_landed_costs_line = fields.Boolean()
+
+    @api.onchange("is_landed_costs_line")
+    def _onchange_is_landed_costs_line(self):
+        """Mark an invoice line as a landed cost line and adapt `self.account_id`.
+        The default value can be set according to `self.product_id.landed_cost_ok`."""
+        if self.product_id:
+            accounts = self.product_id.product_tmpl_id._get_product_accounts()
+            if self.product_type != "service":
+                self.account_id = accounts["expense"]
+                self.is_landed_costs_line = False
+            elif (
+                self.is_landed_costs_line and
+                self.move_id.company_id.anglo_saxon_accounting
+            ):
+                self.account_id = accounts["stock_input"]
+            else:
+                self.account_id = accounts["expense"]
+
+    @api.onchange("product_id")
+    def _onchange_is_landed_costs_line_product(self):
+        if self.product_id.landed_cost_ok:
+            self.is_landed_costs_line = True
+        else:
+            self.is_landed_costs_line = False
+
+
+class AccountInvoice(models.Model):
+    _inherit = "account.invoice"
+
+    landed_costs_ids = fields.One2many(
+        "stock.landed.cost", "vendor_bill_id", string="Landed Costs")
+    landed_costs_visible = fields.Boolean(compute="_compute_landed_costs_visible")
+
+    @api.depends("invoice_line_ids", "invoice_line_ids.is_landed_costs_line")
+    def _compute_landed_costs_visible(self):
+        for invoice in self:
+            if invoice.landed_costs_ids:
+                invoice.landed_costs_visible = False
+            else:
+                invoice.landed_costs_visible = any(
+                    line.is_landed_costs_line for line in invoice.line_ids)
+
+    def button_create_landed_costs(self):
+        """
+        Create a `stock.landed.cost` record associated to the account move of `self`,
+        each `stock.landed.costs` lines mirroring the current `account.move.line`
+        of self.
+        """
+        self.ensure_one()
+        landed_costs_lines = self.invoice_line_ids.filtered(
+            lambda line: line.is_landed_costs_line)
+
+        landed_costs = self.env["stock.landed.cost"].create({
+            "vendor_bill_id": self.id,
+            "cost_lines": [(0, 0, {
+                "product_id": l.product_id.id,
+                "name": l.product_id.name,
+                "account_id": l.product_id.product_tmpl_id.get_product_accounts()[
+                    "stock_input"].id,
+                "price_unit": l.currency_id._convert(
+                    l.price_subtotal, l.company_currency_id, l.company_id,
+                    l.move_id.date),
+                "split_method": l.product_id.split_method_landed_cost or "equal",
+            }) for l in landed_costs_lines],
+        })
+        action = self.env.ref("stock_landed_costs_oca.action_stock_landed_cost")
+        return dict(
+            action, view_mode="form", res_id=landed_costs.id, views=[(False, "form")])
+
+    def action_view_landed_costs(self):
+        self.ensure_one()
+        action = self.env.ref("stock_landed_costs_oca.action_stock_landed_cost")
+        domain = [("id", "in", self.landed_costs_ids.ids)]
+        context = dict(self.env.context, default_vendor_bill_id=self.id)
+        views = [
+            (self.env.ref(
+                "stock_landed_costs_oca.view_stock_landed_cost_tree2").id, "tree"),
+            (False, "form"), (False, "kanban")
+        ]
+        return dict(action, domain=domain, context=context, views=views)
+
+    def _prepare_invoice_line_from_po_line(self, line):
+        data = super(AccountInvoice, self)._prepare_invoice_line_from_po_line(line)
+        data.update({'is_landed_costs_line': line.product_id.landed_cost_ok})
+        return data
